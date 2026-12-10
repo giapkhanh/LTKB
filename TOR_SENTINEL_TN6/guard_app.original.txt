@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from tn3.core import run_experiment, save_results, build_markdown_report
+from tn3.guard import verify_tor, guarded_get, simulate_fault, append_log, TorGuardError
+
+ROOT = Path(__file__).resolve().parent
+RESULTS = ROOT / "results"
+LOG_PATH = RESULTS / "tor_guard_events.jsonl"
+HISTORY_PATH = RESULTS / "comparison_history.json"
+
+st.set_page_config(
+    page_title="TOR SENTINEL | Network Security Lab",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ---------- Theme ----------
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
+:root { --ink:#e8eef8; --muted:#8fa1bb; --panel:#111d30; --line:#243650; --cyan:#45d6e8; --green:#3ddc97; --red:#ff647c; --amber:#ffc857; }
+html, body, [class*="css"] { font-family:'Manrope',sans-serif; }
+.stApp { background: radial-gradient(circle at 10% 0%, #132b46 0, #0a1424 38%, #08111e 100%); color:var(--ink); }
+.block-container { padding-top:1.6rem; padding-bottom:3rem; max-width:1500px; }
+[data-testid="stSidebar"] { background:linear-gradient(180deg,#0e1b2d,#0a1422); border-right:1px solid #20334d; }
+[data-testid="stMetric"] { background:linear-gradient(145deg,rgba(22,40,63,.96),rgba(14,27,44,.96)); border:1px solid #29415f; padding:16px 18px; border-radius:15px; box-shadow:0 8px 24px #0002; }
+[data-testid="stMetricLabel"] { color:#91a7c2 !important; font-weight:700; }
+[data-testid="stMetricValue"] { color:#f0f6ff !important; }
+[data-testid="stMetricDelta"] { font-family:'DM Mono',monospace; }
+.stButton>button, .stDownloadButton>button { border-radius:10px; border:1px solid #315273; font-weight:800; min-height:2.65rem; }
+.stButton>button[kind="primary"] { background:linear-gradient(90deg,#087f9b,#13a7b7); border:0; }
+.stTabs [data-baseweb="tab-list"] { gap:8px; background:#0d1b2c; padding:8px; border:1px solid #203650; border-radius:13px; }
+.stTabs [data-baseweb="tab"] { border-radius:9px; color:#a9bad0; font-weight:800; }
+.stTabs [aria-selected="true"] { background:#17334d; color:#56deea !important; }
+hr { border-color:#263a54; }
+.hero { padding:25px 28px; border:1px solid #29415d; border-radius:20px; background:linear-gradient(115deg,rgba(17,43,67,.96),rgba(14,27,46,.88)); margin-bottom:20px; position:relative; overflow:hidden; }
+.hero:after { content:'◉'; position:absolute; right:34px; top:-45px; font-size:180px; color:#2bd0df12; }
+.eyebrow { color:#52d9e8; letter-spacing:2.5px; font:500 11px 'DM Mono',monospace; }
+.hero h1 { margin:8px 0 4px; font-size:31px; letter-spacing:-1px; color:#f4f8ff; }
+.hero p { color:#9eb1c9; margin:0; max-width:760px; }
+.section-title { color:#eaf2ff; font-size:19px; font-weight:800; margin:6px 0 4px; }
+.section-sub { color:#8fa3bd; font-size:13px; margin-bottom:14px; }
+.panel { background:linear-gradient(145deg,#13243a,#101c2e); border:1px solid #2a405b; border-radius:15px; padding:17px 19px; }
+.status { display:inline-block; border-radius:999px; padding:5px 11px; font:700 11px 'DM Mono',monospace; letter-spacing:.7px; }
+.status-green { color:#62edb0; background:#123d34; border:1px solid #237c63; }
+.status-red { color:#ff8798; background:#451f31; border:1px solid #873c55; }
+.status-amber { color:#ffd77d; background:#46371c; border:1px solid #80632a; }
+.small-muted { color:#8fa3bd; font-size:12px; }
+.kv { color:#90a5bf; font-size:12px; }
+.big-ip { font:500 22px 'DM Mono',monospace; color:#f0f7ff; }
+div[data-testid="stDataFrame"] { border:1px solid #263c57; border-radius:12px; overflow:hidden; }
+code { color:#62dce8 !important; }
+</style>
+""", unsafe_allow_html=True)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_history():
+    if not HISTORY_PATH.exists():
+        return []
+    try:
+        return json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def save_history(data):
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    history = load_history()
+    history.append(data)
+    HISTORY_PATH.write_text(json.dumps(history[-30:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def fmt(value, digits=3, suffix=""):
+    return "—" if value is None else f"{value:.{digits}f}{suffix}"
+
+
+def latest_comparison():
+    return st.session_state.get("comparison_result")
+
+
+# ---------- Sidebar ----------
+with st.sidebar:
+    st.markdown("<div class='eyebrow'>LAB CONFIGURATION</div>", unsafe_allow_html=True)
+    st.markdown("## ⚙️ Cấu hình thực nghiệm")
+    proxy = st.text_input("Tor SOCKS5 proxy", "socks5h://127.0.0.1:9050")
+    url = st.text_input("URL HTTPS kiểm thử", "https://example.com")
+    timeout = st.slider("Timeout (giây)", 5, 60, 20)
+    repetitions = st.slider("Số lượt đo / chế độ", 3, 20, 5)
+    st.divider()
+    st.markdown("**Chế độ hoạt động**")
+    st.markdown("<span class='status status-green'>FAIL-CLOSED</span> &nbsp; <span class='small-muted'>Không fallback Direct</span>", unsafe_allow_html=True)
+    st.caption("Direct chỉ được dùng trong bài so sánh khi bạn chủ động nhấn chạy thực nghiệm.")
+    st.divider()
+    st.caption("TOR SENTINEL · THỰC NGHIỆM 3 MỞ RỘNG")
+
+# ---------- Header ----------
+st.markdown("""
+<div class="hero">
+  <div class="eyebrow">NETWORK SECURITY · EXPERIMENT 03</div>
+  <h1>TOR SENTINEL</h1>
+  <p>Trung tâm giám sát kết nối Tor, đánh giá hiệu năng và kiểm thử cơ chế phòng thủ rò rỉ IP bằng chính sách fail-closed.</p>
+</div>
+""", unsafe_allow_html=True)
+
+t_overview, t_compare, t_guard, t_sim, t_history = st.tabs([
+    "◈  Tổng quan", "⇄  So sánh Direct / Tor", "🛡️  Phòng thủ", "⚠️  Mô phỏng sự cố", "▤  Lịch sử & báo cáo"
+])
+
+# ---------- Overview ----------
+with t_overview:
+    result = latest_comparison()
+    log_rows = []
+    if LOG_PATH.exists():
+        try:
+            log_rows = [json.loads(x) for x in LOG_PATH.read_text(encoding="utf-8").splitlines() if x.strip()]
+        except Exception:
+            log_rows = []
+    blocked_count = sum(1 for x in log_rows if x.get("status") == "BLOCKED" or x.get("event") in {"REQUEST_BLOCKED", "VERIFY_BLOCKED"})
+    total_events = len(log_rows)
+    tor_state = st.session_state.get("guard_verify")
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric("TRẠNG THÁI TOR", "VERIFIED" if tor_state else "CHƯA XÁC MINH", help="Chỉ VERIFIED khi endpoint Tor Project trả IsTor=true")
+    c2.metric("SỰ KIỆN ĐÃ GHI", total_events)
+    c3.metric("YÊU CẦU BỊ CHẶN", blocked_count)
+    c4.metric("LẦN SO SÁNH", len(load_history()))
+    st.markdown("<div class='section-title'>Trạng thái hệ thống</div><div class='section-sub'>Thông tin tổng hợp từ phiên chạy hiện tại và nhật ký cục bộ.</div>", unsafe_allow_html=True)
+    left,right = st.columns([1.15,1])
+    with left:
+        if tor_state:
+            st.markdown("<div class='panel'><span class='status status-green'>● TOR VERIFIED</span><p class='small-muted'>Đường truyền được endpoint Tor Project nhận diện tại thời điểm kiểm tra.</p><div class='kv'>IP EXIT QUAN SÁT ĐƯỢC</div><div class='big-ip'>" + str(tor_state.get("exit_ip") or "Không được trả về") + "</div><div class='small-muted'>Kiểm tra: " + str(tor_state.get("checked_at_utc", "")) + "</div></div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='panel'><span class='status status-amber'>● CHƯA XÁC MINH</span><p class='small-muted'>Chưa có kết quả xác minh Tor thành công. Yêu cầu qua Tor Guard đang bị khóa.</p></div>", unsafe_allow_html=True)
+    with right:
+        if result:
+            d,t = result["summary"]["direct"], result["summary"]["tor"]
+            st.markdown("<div class='panel'><div class='kv'>THỜI GIAN PHẢN HỒI TRUNG BÌNH</div>", unsafe_allow_html=True)
+            m1,m2 = st.columns(2)
+            m1.metric("Direct", fmt(d["mean_seconds"],3," s"))
+            m2.metric("Tor", fmt(t["mean_seconds"],3," s"))
+            st.markdown("</div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='panel'><div class='kv'>HIỆU NĂNG</div><p class='small-muted'>Chưa có dữ liệu so sánh. Mở tab <b>So sánh Direct / Tor</b> để chạy phép đo.</p></div>", unsafe_allow_html=True)
+    st.markdown("<div class='section-title'>Quy trình xử lý</div>", unsafe_allow_html=True)
+    p1,p2,p3 = st.columns(3)
+    p1.markdown("<div class='panel'><span class='status status-green'>01 · VERIFY</span><h4>Xác minh tuyến Tor</h4><p class='small-muted'>Kiểm tra SOCKS5 và IsTor=true trước khi mở quyền truy cập.</p></div>", unsafe_allow_html=True)
+    p2.markdown("<div class='panel'><span class='status status-amber'>02 · MONITOR</span><h4>Đo & giám sát</h4><p class='small-muted'>Ghi nhận IP, thời gian phản hồi, mã HTTP và số byte nhận được.</p></div>", unsafe_allow_html=True)
+    p3.markdown("<div class='panel'><span class='status status-red'>03 · BLOCK</span><h4>Chặn khi có lỗi</h4><p class='small-muted'>Nếu không xác minh được Tor, yêu cầu bị từ chối, không fallback Direct.</p></div>", unsafe_allow_html=True)
+
+# ---------- Comparison ----------
+with t_compare:
+    st.markdown("<div class='section-title'>Phòng thực nghiệm hiệu năng</div><div class='section-sub'>So sánh kết nối trực tiếp và kết nối qua Tor trong cùng điều kiện kiểm thử.</div>", unsafe_allow_html=True)
+    st.warning("Lưu ý: bài đo này chủ động tạo một số yêu cầu kết nối trực tiếp để làm đường đối chứng. Đây là chức năng thực nghiệm riêng, không phải cơ chế dự phòng của Tor Guard.")
+    col_run, col_info = st.columns([1,2])
+    with col_run:
+        run_clicked = st.button("▶  CHẠY SO SÁNH", type="primary", use_container_width=True)
+    with col_info:
+        st.markdown(f"<div class='panel'><span class='kv'>THIẾT LẬP HIỆN TẠI</span><br><b>{repetitions} lượt / chế độ</b> &nbsp; · &nbsp; Timeout {timeout}s<br><span class='small-muted'>{url}</span></div>", unsafe_allow_html=True)
+    if run_clicked:
+        if not url.lower().startswith("https://"):
+            st.error("Chỉ chấp nhận URL HTTPS.")
+        else:
+            with st.spinner("Đang kiểm tra IP và đo thời gian phản hồi Direct / Tor..."):
+                try:
+                    data = run_experiment(proxy=proxy, url=url, repetitions=repetitions, timeout=timeout)
+                    st.session_state["comparison_result"] = data
+                    save_history(data)
+                    json_path, csv_path = save_results(data, str(RESULTS))
+                    st.session_state["last_export_paths"] = [json_path, csv_path]
+                    st.success("Đã hoàn thành phép đo và lưu dữ liệu.")
+                except Exception as exc:
+                    st.error(f"Không thể hoàn thành phép đo: {type(exc).__name__}: {exc}")
+    data = latest_comparison()
+    if data:
+        st.divider()
+        d,t = data["summary"]["direct"], data["summary"]["tor"]
+        a,b,c,dcol = st.columns(4)
+        a.metric("DIRECT · THÀNH CÔNG", f"{d['successes']}/{d['attempts']}", f"{d['success_rate']:.0%}")
+        b.metric("TOR · THÀNH CÔNG", f"{t['successes']}/{t['attempts']}", f"{t['success_rate']:.0%}")
+        dmean,tmean = d["mean_seconds"],t["mean_seconds"]
+        c.metric("DIRECT · MEAN", fmt(dmean,3," s"))
+        dcol.metric("TOR · MEAN", fmt(tmean,3," s"))
+        st.markdown("<div class='section-title'>01 · So sánh tuyến mạng</div>", unsafe_allow_html=True)
+        rd,rt = data["route_checks"]["direct"],data["route_checks"]["tor"]
+        route_df = pd.DataFrame([
+            {"Chỉ tiêu":"IP quan sát được","Direct":rd.get("ip") or "Không có dữ liệu","Tor":rt.get("ip") or "Không có dữ liệu"},
+            {"Chỉ tiêu":"Tor Project IsTor","Direct":"Không áp dụng","Tor":str(rt.get("is_tor"))},
+            {"Chỉ tiêu":"HTTP status","Direct":rd.get("http_status"),"Tor":rt.get("http_status")},
+        ])
+        st.dataframe(route_df, use_container_width=True, hide_index=True)
+        if rt.get("is_tor") is True:
+            st.success("Tor Project xác nhận IsTor=true trong lần kiểm tra tuyến này.")
+        else:
+            st.error("Không xác minh được IsTor=true. Hãy diễn giải kết quả Tor một cách thận trọng.")
+        st.markdown("<div class='section-title'>02 · Biểu đồ thời gian từng lượt</div>", unsafe_allow_html=True)
+        measurements = pd.DataFrame(data["measurements"])
+        successful = measurements[measurements["success"] == True].copy()
+        if not successful.empty:
+            successful["Lượt"] = successful.groupby("mode").cumcount() + 1
+            successful["Chế độ"] = successful["mode"].map({"direct":"Direct","tor":"Tor"})
+            fig = px.line(successful, x="Lượt", y="elapsed_seconds", color="Chế độ", markers=True,
+                          color_discrete_map={"Direct":"#45d6e8","Tor":"#ffbd59"},
+                          labels={"elapsed_seconds":"Thời gian (giây)","Lượt":"Lượt đo"},
+                          template="plotly_dark")
+            fig.update_layout(paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(12,25,41,.65)",legend_title_text="",margin=dict(l=10,r=10,t=25,b=10))
+            st.plotly_chart(fig,use_container_width=True)
+            avg_df = pd.DataFrame([{"Chế độ":"Direct","Thời gian trung bình":dmean or 0}, {"Chế độ":"Tor","Thời gian trung bình":tmean or 0}])
+            fig2 = px.bar(avg_df,x="Chế độ",y="Thời gian trung bình",color="Chế độ",
+                          color_discrete_map={"Direct":"#45d6e8","Tor":"#ffbd59"},text_auto=".3f",template="plotly_dark")
+            fig2.update_layout(showlegend=False,paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(12,25,41,.65)",margin=dict(l=10,r=10,t=25,b=10),yaxis_title="Giây")
+            st.plotly_chart(fig2,use_container_width=True)
+        else:
+            st.info("Chưa có lượt đo thành công để vẽ biểu đồ.")
+        st.markdown("<div class='section-title'>03 · Bảng dữ liệu chi tiết</div>", unsafe_allow_html=True)
+        display = measurements.rename(columns={"mode":"Chế độ","success":"Thành công","status_code":"HTTP","elapsed_seconds":"Thời gian (s)","bytes_received":"Byte nhận","error":"Lỗi"})
+        display["Chế độ"] = display["Chế độ"].map({"direct":"Direct","tor":"Tor"})
+        st.dataframe(display,use_container_width=True,hide_index=True)
+        st.markdown("<div class='section-title'>04 · Nhận xét định lượng</div>", unsafe_allow_html=True)
+        if dmean is not None and tmean is not None and dmean > 0:
+            delta_pct = (tmean-dmean)/dmean*100
+            x,y = st.columns(2)
+            x.metric("Chênh lệch trung bình Tor - Direct", f"{tmean-dmean:+.3f} s")
+            y.metric("Chênh lệch tương đối", f"{delta_pct:+.1f}%")
+            st.caption("Giá trị dương nghĩa là thời gian trung bình qua Tor cao hơn trong mẫu đo này; không đại diện cho mọi mạng hoặc mọi thời điểm.")
+        else:
+            st.info("Chưa đủ số liệu thành công ở cả hai chế độ để tính chênh lệch.")
+        report = build_markdown_report(data)
+        st.download_button("⬇ Tải báo cáo Markdown",report,file_name="bao_cao_so_sanh_tor.md",mime="text/markdown")
+        st.download_button("⬇ Tải dữ liệu JSON",json.dumps(data,ensure_ascii=False,indent=2),file_name="tor_comparison.json",mime="application/json")
+        st.download_button("⬇ Tải dữ liệu CSV",measurements.to_csv(index=False).encode("utf-8-sig"),file_name="tor_measurements.csv",mime="text/csv")
+    else:
+        st.info("Chưa có dữ liệu. Nhấn **CHẠY SO SÁNH** để bắt đầu một phiên thực nghiệm.")
+
+# ---------- Guard ----------
+with t_guard:
+    st.markdown("<div class='section-title'>Tor Guard · Kiểm soát truy cập an toàn</div><div class='section-sub'>Mọi yêu cầu chỉ được mở khi endpoint Tor Project xác nhận IsTor=true.</div>", unsafe_allow_html=True)
+    c1,c2 = st.columns([1,1])
+    with c1:
+        if st.button("🔎  XÁC MINH TOR NGAY",type="primary",use_container_width=True):
+            try:
+                verified = verify_tor(proxy,timeout)
+                st.session_state["guard_verify"] = verified
+                append_log({"time":utc_now(),"event":"VERIFY_OK",**verified},str(LOG_PATH))
+                st.success("VERIFIED · IsTor=true")
+            except TorGuardError as exc:
+                st.session_state["guard_verify"] = None
+                append_log({"time":utc_now(),"event":"VERIFY_BLOCKED","reason":str(exc)},str(LOG_PATH))
+                st.error(f"BLOCKED · {exc}")
+    with c2:
+        verified = st.session_state.get("guard_verify")
+        if verified:
+            st.markdown("<div class='panel'><span class='status status-green'>● VERIFIED</span><p class='small-muted'>IP Exit: <b>"+str(verified.get("exit_ip") or "N/A")+"</b></p></div>",unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='panel'><span class='status status-red'>● ACCESS LOCKED</span><p class='small-muted'>Chưa xác minh được Tor. Yêu cầu truy cập đang bị khóa.</p></div>",unsafe_allow_html=True)
+    st.divider()
+    st.markdown("**Yêu cầu HTTPS qua Tor**")
+    guarded_url = st.text_input("Địa chỉ HTTPS",url,key="guarded_url")
+    if not st.session_state.get("guard_verify"):
+        st.button("🔒 Truy cập qua Tor",disabled=True,use_container_width=True)
+        st.caption("Nút được khóa cho đến khi xác minh Tor thành công.")
+    elif st.button("🔐 TRUY CẬP QUA TOR",type="primary",use_container_width=True):
+        try:
+            response = guarded_get(guarded_url,proxy,timeout)
+            append_log({"time":utc_now(),"event":"REQUEST_ALLOWED",**response},str(LOG_PATH))
+            st.success(f"ALLOWED · HTTP {response['http_status']} · {response['elapsed_seconds']} giây · {response['bytes_received']} bytes")
+            st.json(response)
+        except TorGuardError as exc:
+            append_log({"time":utc_now(),"event":"REQUEST_BLOCKED","reason":str(exc)},str(LOG_PATH))
+            st.error(f"BLOCKED · {exc}")
+    st.info("Phạm vi bảo vệ: lớp ứng dụng của chương trình này. Đây không phải firewall/kill switch cấp hệ điều hành và không kiểm soát các ứng dụng khác trên máy.")
+
+# ---------- Simulation ----------
+with t_sim:
+    st.markdown("<div class='section-title'>Fault Injection · Kiểm thử khả năng phòng thủ</div><div class='section-sub'>Các phép thử an toàn chỉ tác động tới đầu vào và cổng localhost giả lập.</div>",unsafe_allow_html=True)
+    scenarios = [
+        ("TOR STOPPED","Tor bị ngắt · localhost port 1","tor_stopped","Mô phỏng proxy không có dịch vụ lắng nghe."),
+        ("WRONG SOCKS5","Sai cấu hình SOCKS5 · localhost port 2","wrong_proxy","Mô phỏng địa chỉ hoặc cổng proxy sai."),
+        ("NON-TOR ROUTE","Endpoint trả IsTor=false","non_tor","Dùng phản hồi giả lập cục bộ để kiểm tra nhánh từ chối.")
+    ]
+    cols = st.columns(3)
+    for col,(tag,label,kind,desc) in zip(cols,scenarios):
+        with col:
+            st.markdown(f"<div class='panel'><span class='status status-amber'>{tag}</span><h4>{label}</h4><p class='small-muted'>{desc}</p></div>",unsafe_allow_html=True)
+            if st.button("Chạy tình huống",key=f"run_{kind}",use_container_width=True):
+                outcome = simulate_fault(kind,proxy)
+                outcome["time"] = utc_now()
+                append_log({"event":"FAULT_INJECTION",**outcome},str(LOG_PATH))
+                st.session_state[f"fault_{kind}"] = outcome
+    for _,label,kind,_ in scenarios:
+        outcome = st.session_state.get(f"fault_{kind}")
+        if outcome:
+            if outcome.get("status") == "BLOCKED":
+                st.success(f"PASS · {label} · Hệ thống đã chặn đúng")
+            else:
+                st.error(f"FAIL · {label} · Hệ thống chưa chặn")
+            with st.expander(f"Chi tiết: {label}"):
+                st.json(outcome)
+    st.caption("Các bài thử không tắt Tor thật, không tác động relay và không gửi lưu lượng tấn công tới hệ thống bên ngoài.")
+
+# ---------- History ----------
+with t_history:
+    st.markdown("<div class='section-title'>Lịch sử thực nghiệm & nhật ký an ninh</div><div class='section-sub'>Dữ liệu được lưu cục bộ trong thư mục results của dự án.</div>",unsafe_allow_html=True)
+    history = load_history()
+    if history:
+        hist_rows=[]
+        for item in history:
+            hist_rows.append({"Thời điểm UTC":item.get("created_at_utc"),"URL":item.get("configuration",{}).get("url"),"Số lượt/chế độ":item.get("configuration",{}).get("repetitions"),"Direct mean (s)":item.get("summary",{}).get("direct",{}).get("mean_seconds"),"Tor mean (s)":item.get("summary",{}).get("tor",{}).get("mean_seconds"),"IsTor":item.get("route_checks",{}).get("tor",{}).get("is_tor")})
+        st.dataframe(pd.DataFrame(hist_rows).iloc[::-1],use_container_width=True,hide_index=True)
+        st.download_button("⬇ Xuất toàn bộ lịch sử JSON",json.dumps(history,ensure_ascii=False,indent=2),file_name="tor_comparison_history.json",mime="application/json")
+    else:
+        st.info("Chưa có phiên so sánh nào được lưu.")
+    st.divider()
+    if LOG_PATH.exists():
+        events=[json.loads(line) for line in LOG_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if events:
+            st.markdown("**Nhật ký sự kiện Tor Guard**")
+            st.dataframe(pd.DataFrame(events).iloc[::-1],use_container_width=True,hide_index=True)
+            st.download_button("⬇ Tải nhật ký JSONL",LOG_PATH.read_text(encoding="utf-8"),file_name="tor_guard_events.jsonl",mime="application/json")
+        else:
+            st.info("Nhật ký hiện chưa có sự kiện.")
+    else:
+        st.info("Chưa có nhật ký Tor Guard.")
+
+st.divider()
+st.markdown("<div style='text-align:center;color:#7187a3;font:11px DM Mono,monospace;letter-spacing:1.4px'>TOR SENTINEL · EDUCATIONAL NETWORK SECURITY LAB · FAIL-CLOSED BY DESIGN</div>",unsafe_allow_html=True)
